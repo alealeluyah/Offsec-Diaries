@@ -1,6 +1,7 @@
 # Merges a Dependabot security PR by itself when:
 #   1. every GitHub Actions check on the PR's commit finished green ("Dependabot build" and CI, if any), and
-#   2. no direct dependency jumps a major version (those wait for a person), and
+#   2. no direct dependency jumps a major version, by Dependabot's metadata or by the package.json /
+#      requirements / pyproject change itself (those wait for a person), and
 #   3. it is not a grouped *version* update (only the "security-fixes" group merges by itself).
 # It never runs code from the PR. Runs after "Dependabot check" or "CI" finishes (the last one to finish
 # merges). On Mondays and Thursdays it also goes through all open Dependabot PRs: it merges the green ones and
@@ -58,6 +59,29 @@ jobs:
               pb = [int(x) for x in re.findall(r"\d+", b)[:2]] + [0, 0]
               return pa[0] != pb[0] or (pa[0] == 0 and pa[1] != pb[1])
 
+          MANIFEST = re.compile(r"(^|/)(package\.json|pyproject\.toml|requirements[^/]*\.txt)$")
+          NPM_LINE = re.compile(r'^[+-]\s*"([^"]+)"\s*:\s*"[^\d"]*(\d[^"]*)"')
+          PY_LINE = re.compile(r'^[+-]\s*"?([A-Za-z0-9][A-Za-z0-9_.\-]*(?:\[[^\]]*\])?)\s*(?:===|==|>=|~=|<=|>|<)\s*v?(\d[^",;\s]*)')
+
+          def manifest_major(repo, number):
+              files = json.loads(gh("api", f"repos/{repo}/pulls/{number}/files?per_page=100"))
+              for f in files:
+                  if not MANIFEST.search(f["filename"]):
+                      continue
+                  if f.get("patch") is None:
+                      return f"cannot read the change to {f['filename']}. It waits for a person."
+                  old, new = {}, {}
+                  for line in f["patch"].splitlines():
+                      if line[:1] not in "+-" or line[:3] in ("+++", "---"):
+                          continue
+                      m = NPM_LINE.match(line) if f["filename"].endswith(".json") else PY_LINE.match(line)
+                      if m:
+                          (old if line[0] == "-" else new)[m.group(1)] = m.group(2)
+                  for name in sorted(old.keys() & new.keys()):
+                      if breaking(old[name], new[name]):
+                          return f"{name} {old[name]} -> {new[name]} in {f['filename']} is a major update. It waits for a person."
+              return None
+
           def try_merge(pr):
               sha = pr["headRefOid"]
               # 1. Read the update from Dependabot's commit message.
@@ -94,6 +118,12 @@ jobs:
                   a, b = moves[name]
                   if breaking(a, b):
                       return f"{name} {a} -> {b} is a major update. It waits for a person."
+
+              # Dependabot's metadata can name only indirect packages while package.json moves a direct one
+              # (e.g. next 15 -> 16 to fix postcss), so also read the manifest changes themselves.
+              why = manifest_major(repo, pr["number"])
+              if why:
+                  return why
 
               # 3. Every GitHub Actions check on this commit is finished and green.
               runs = json.loads(gh("api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest"))["check_runs"]
