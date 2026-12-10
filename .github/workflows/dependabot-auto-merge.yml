@@ -1,0 +1,133 @@
+# Merges a Dependabot security PR by itself when:
+#   1. every GitHub Actions check on the PR's commit finished green ("Dependabot build" and CI, if any), and
+#   2. no direct dependency jumps a major version (those wait for a person), and
+#   3. it is not a grouped *version* update (only the "security-fixes" group merges by itself).
+# It never runs code from the PR. Runs after "Dependabot check" or "CI" finishes; the last one to finish merges.
+name: Dependabot auto-merge
+
+on:
+  workflow_run:
+    workflows: ["Dependabot check"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  merge:
+    if: >
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check the PR and merge it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DEPLOY_WORKFLOW: ""
+          ONLY_OWN_CHECK: ""
+        shell: python3 {0}
+        run: |
+          import json, os, re, subprocess, sys
+
+          def gh(*args):
+              return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+
+          repo, sha, branch = os.environ["REPO"], os.environ["SHA"], os.environ["BRANCH"]
+
+          prs = json.loads(gh("pr", "list", "--repo", repo, "--state", "open", "--head", branch,
+                              "--json", "number,author,headRefOid,title"))
+          pr = next((p for p in prs if p["headRefOid"] == sha
+                     and p["author"]["login"] in ("app/dependabot", "dependabot[bot]", "dependabot")), None)
+          if not pr:
+              print("No open Dependabot PR at this commit. Nothing to do.")
+              sys.exit(0)
+          print(f"PR #{pr['number']}: {pr['title']}")
+
+          # 1. Every GitHub Actions check on this commit is finished and green.
+          runs = json.loads(gh("api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest"))["check_runs"]
+          runs = [r for r in runs if (r.get("app") or {}).get("slug") == "github-actions"]
+          if os.environ.get("ONLY_OWN_CHECK") == "1":
+              # This repo's own CI is already red on the main branch, so only the Dependabot build gates the merge.
+              runs = [r for r in runs if r["name"] == "Dependabot build"]
+          if not any(r["name"] == "Dependabot build" for r in runs):
+              print("The Dependabot build has not run on this commit. Nothing to do.")
+              sys.exit(0)
+          failed = [r["name"] for r in runs if r["status"] == "completed"
+                    and r["conclusion"] not in ("success", "skipped", "neutral")]
+          pending = [r["name"] for r in runs if r["status"] != "completed"]
+          if failed:
+              print(f"Checks failed: {failed}. The PR waits for a person.")
+              sys.exit(0)
+          if pending:
+              print(f"Checks still running: {pending}. The last one to finish merges.")
+              sys.exit(0)
+
+          # 2. Read the update from Dependabot's commit message.
+          msg = json.loads(gh("api", f"repos/{repo}/commits/{sha}"))["commit"]["message"]
+          meta = re.search(r"^---\n(.*?)^\.\.\.", msg, re.S | re.M)
+          deps, cur = [], None
+          for line in (meta.group(1) if meta else "").splitlines():
+              m = re.match(r"\s*-?\s*([a-z-]+):\s*\"?(.*?)\"?\s*$", line)
+              if not m:
+                  continue
+              key, val = m.groups()
+              if line.lstrip().startswith("- "):
+                  cur = {}
+                  deps.append(cur)
+              if cur is not None:
+                  cur[key] = val
+          if not deps:
+              print("No Dependabot metadata in the commit. The PR waits for a person.")
+              sys.exit(0)
+
+          groups = {d.get("dependency-group") for d in deps if d.get("dependency-group")}
+          if groups - {"security-fixes"}:
+              print(f"Grouped version update {sorted(groups)}. Only security fixes merge by themselves.")
+              sys.exit(0)
+
+          # From/to versions: "Bumps [x](url) from A to B", "Updates `x` from A to B", "Bump x from A to B".
+          text = pr["title"] + "\n" + msg
+          moves = {}
+          pattern = r"(?:Bumps \[([^\]]+)\]\([^)]*\)|Updates `([^`]+)`|[Bb]ump (\S+)) from v?(\S+?) to v?(\S+?)[.,]?(?:\s|$)"
+          for m in re.findall(pattern, text, re.M):
+              moves.setdefault(m[0] or m[1] or m[2], (m[3], m[4]))
+
+          def breaking(a, b):
+              pa = [int(x) for x in re.findall(r"\d+", a)[:2]] + [0, 0]
+              pb = [int(x) for x in re.findall(r"\d+", b)[:2]] + [0, 0]
+              return pa[0] != pb[0] or (pa[0] == 0 and pa[1] != pb[1])
+
+          for d in deps:
+              name, kind = d.get("dependency-name", ""), d.get("dependency-type", "")
+              if not kind.startswith("direct"):
+                  continue
+              if d.get("update-type") == "version-update:semver-major":
+                  print(f"{name}: major update. The PR waits for a person.")
+                  sys.exit(0)
+              if name not in moves:
+                  print(f"{name}: cannot read the old version. The PR waits for a person.")
+                  sys.exit(0)
+              a, b = moves[name]
+              if breaking(a, b):
+                  print(f"{name}: {a} -> {b} is a major update. The PR waits for a person.")
+                  sys.exit(0)
+              print(f"{name}: {a} -> {b} (same major)")
+
+          gh("pr", "merge", str(pr["number"]), "--repo", repo, "--squash", "--delete-branch", "--match-head-commit", sha)
+          print(f"Merged PR #{pr['number']}.")
+
+          # A merge made with the built-in token does not start push workflows, so start the deploy here.
+          wf = os.environ.get("DEPLOY_WORKFLOW", "")
+          if wf and not wf.startswith("__"):
+              gh("workflow", "run", wf, "--repo", repo, "--ref", json.loads(gh("api", f"repos/{repo}"))["default_branch"])
+              print(f"Started {wf}.")

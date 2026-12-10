@@ -1,0 +1,76 @@
+# Builds every project whose dependency files a Dependabot PR changes.
+# Read-only token, no secrets: it runs the PR's code, so it gets no write access.
+# "Dependabot auto-merge" merges the PR only after this check (and CI, if the repo has one) passes.
+name: Dependabot check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependabot-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Dependabot build
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: "1"
+      PUPPETEER_SKIP_DOWNLOAD: "1"
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+      CYPRESS_INSTALL_BINARY: "0"
+      NEXT_TELEMETRY_DISABLED: "1"
+      ASTRO_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        run: npm install -g pnpm@11
+
+      - name: Build the changed projects
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          dirs=$(git diff --name-only "$BASE_SHA" HEAD \
+            | grep -E '(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|requirements[^/]*\.txt|pyproject\.toml|uv\.lock)$' \
+            | xargs -rn1 dirname | sort -u)
+          if [ -z "$dirs" ]; then echo "No dependency files changed."; exit 0; fi
+          for d in $dirs; do
+            echo "::group::$d"
+            cd "$GITHUB_WORKSPACE/$d"
+            if [ -f pnpm-lock.yaml ] || [ -f package-lock.json ]; then
+              if [ -f pnpm-lock.yaml ]; then pm=pnpm; pnpm install --frozen-lockfile; else pm=npm; npm ci --no-audit --no-fund; fi
+              # Files the build needs that are generated, not committed.
+              if [ -f sst.config.ts ]; then npx sst install; fi
+              if [ -f prisma/schema.prisma ]; then npx prisma generate; fi
+              if [ "${CHECK_SKIP_BUILD:-}" = "1" ]; then
+                echo "Build skipped here: the repo's CI builds it."
+              elif [ -n "${CHECK_BUILD_CMD:-}" ]; then
+                bash -c "$CHECK_BUILD_CMD"
+              elif jq -e '.scripts.build' package.json >/dev/null; then
+                $pm run build
+              fi
+            elif [ -f uv.lock ]; then
+              pipx install uv && uv sync --frozen
+            elif [ -f requirements.txt ]; then
+              python3 -m venv /tmp/venv && /tmp/venv/bin/pip install --quiet -r requirements.txt
+            elif [ -f pyproject.toml ]; then
+              python3 -m venv /tmp/venv && /tmp/venv/bin/pip install --quiet .
+            else
+              echo "No lockfile in $d; nothing to build."
+            fi
+            echo "::endgroup::"
+          done

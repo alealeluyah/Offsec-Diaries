@@ -1,3 +1,4 @@
+# Security fixes (minor/patch) come grouped as "security-fixes"; dependabot-auto-merge.yml merges them after the build passes.
 version: 2
 updates:
   - package-ecosystem: "npm"
@@ -9,6 +10,9 @@ updates:
         applies-to: "version-updates"
         patterns:
           - "*"
+      security-fixes:
+        applies-to: security-updates
+        update-types: [minor, patch]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
