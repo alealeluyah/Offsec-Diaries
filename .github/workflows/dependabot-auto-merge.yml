@@ -3,7 +3,8 @@
 #   2. no direct dependency jumps a major version (those wait for a person), and
 #   3. it is not a grouped *version* update (only the "security-fixes" group merges by itself).
 # It never runs code from the PR. Runs after "Dependabot check" or "CI" finishes (the last one to finish
-# merges), and once a day for PRs whose check was re-run by the daily retry.
+# merges). On Mondays and Thursdays it also goes through all open Dependabot PRs: it merges the green ones and
+# re-runs a build that failed only because pnpm refuses packages younger than 1 day.
 name: Dependabot auto-merge
 
 on:
@@ -11,15 +12,16 @@ on:
     workflows: ["Dependabot check"]
     types: [completed]
   schedule:
-    - cron: "17 8 * * *"
+    - cron: "17 8 * * 1,4"
 
 permissions:
   contents: write
   pull-requests: write
   checks: read
+  actions: write
 
 concurrency:
-  group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha || 'daily' }}
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha || 'sweep' }}
 
 jobs:
   merge:
@@ -58,23 +60,7 @@ jobs:
 
           def try_merge(pr):
               sha = pr["headRefOid"]
-              # 1. Every GitHub Actions check on this commit is finished and green.
-              runs = json.loads(gh("api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest"))["check_runs"]
-              runs = [r for r in runs if (r.get("app") or {}).get("slug") == "github-actions"]
-              if os.environ.get("ONLY_OWN_CHECK") == "1":
-                  # This repo's own CI is already red on the main branch, so only the Dependabot build gates the merge.
-                  runs = [r for r in runs if r["name"] == "Dependabot build"]
-              if not any(r["name"] == "Dependabot build" for r in runs):
-                  return "the Dependabot build has not run on this commit yet."
-              failed = [r["name"] for r in runs if r["status"] == "completed"
-                        and r["conclusion"] not in ("success", "skipped", "neutral")]
-              pending = [r["name"] for r in runs if r["status"] != "completed"]
-              if failed:
-                  return f"checks failed {failed}. It waits for a person."
-              if pending:
-                  return f"checks still running {pending}. The last one to finish merges."
-
-              # 2. Read the update from Dependabot's commit message.
+              # 1. Read the update from Dependabot's commit message.
               msg = json.loads(gh("api", f"repos/{repo}/commits/{sha}"))["commit"]["message"]
               meta = re.search(r"^---\n(.*?)^\.\.\.", msg, re.S | re.M)
               deps, cur = [], None
@@ -93,7 +79,7 @@ jobs:
               if groups - {"security-fixes"}:
                   return f"grouped version update {sorted(groups)}. Only security fixes merge by themselves."
 
-              # 3. No direct dependency jumps a major version.
+              # 2. No direct dependency jumps a major version.
               moves = {}
               for m in re.findall(PATTERN, pr["title"] + "\n" + msg, re.M):
                   moves.setdefault(m[0] or m[1] or m[2], (m[3], m[4]))
@@ -108,6 +94,34 @@ jobs:
                   a, b = moves[name]
                   if breaking(a, b):
                       return f"{name} {a} -> {b} is a major update. It waits for a person."
+
+              # 3. Every GitHub Actions check on this commit is finished and green.
+              runs = json.loads(gh("api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest"))["check_runs"]
+              runs = [r for r in runs if (r.get("app") or {}).get("slug") == "github-actions"]
+              if os.environ.get("ONLY_OWN_CHECK") == "1":
+                  # This repo's own CI is already red on the main branch, so only the Dependabot build gates the merge.
+                  runs = [r for r in runs if r["name"] == "Dependabot build"]
+              if not any(r["name"] == "Dependabot build" for r in runs):
+                  return "the Dependabot build has not run on this commit yet."
+              failed = [r["name"] for r in runs if r["status"] == "completed"
+                        and r["conclusion"] not in ("success", "skipped", "neutral")]
+              pending = [r["name"] for r in runs if r["status"] != "completed"]
+              if failed:
+                  if os.environ["EVENT"] == "schedule":
+                      rerun = []
+                      for r in runs:
+                          m = re.search(r"/actions/runs/(\d+)", r.get("details_url") or "")
+                          if r["name"] in failed and m and m.group(1) not in rerun:
+                              log = subprocess.run(["gh", "run", "view", m.group(1), "--repo", repo, "--log-failed"],
+                                                   capture_output=True, text=True).stdout
+                              if "MINIMUM_RELEASE_AGE" in log:
+                                  gh("run", "rerun", m.group(1), "--repo", repo, "--failed")
+                                  rerun.append(m.group(1))
+                      if rerun:
+                          return "the build failed only because a package was younger than 1 day. Re-ran it."
+                  return f"checks failed {failed}. It waits for a person."
+              if pending:
+                  return f"checks still running {pending}. The last one to finish merges."
 
               gh("pr", "merge", str(pr["number"]), "--repo", repo, "--squash", "--delete-branch", "--match-head-commit", sha)
               # A merge made with the built-in token does not start push workflows, so start the deploy here.

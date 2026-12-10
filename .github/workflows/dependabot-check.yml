@@ -1,13 +1,10 @@
 # Builds every project whose dependency files a Dependabot PR changes.
 # Read-only token, no secrets: it runs the PR's code, so it gets no write access.
 # "Dependabot auto-merge" merges the PR only after this check (and CI, if the repo has one) passes.
-# pnpm refuses packages younger than 1 day; once a day the "retry" job re-runs checks that failed only for that.
 name: Dependabot check
 
 on:
   pull_request:
-  schedule:
-    - cron: "17 6 * * *"
 
 permissions:
   contents: read
@@ -19,7 +16,7 @@ concurrency:
 jobs:
   build:
     name: Dependabot build
-    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -78,34 +75,3 @@ jobs:
             echo "::endgroup::"
           done
 
-  retry:
-    name: Retry checks blocked by package age
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      actions: write
-      contents: read
-      pull-requests: read
-    steps:
-      - name: Re-run checks that failed only because a package was too new
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -uo pipefail
-          seen=" "
-          gh run list --repo "$REPO" --workflow dependabot-check.yml --event pull_request --limit 100 \
-            --json databaseId,headBranch,conclusion --jq '.[] | "\(.databaseId) \(.headBranch) \(.conclusion)"' |
-          while read -r id branch conclusion; do
-            case "$branch" in dependabot/*) ;; *) continue ;; esac
-            case "$seen" in *" $branch "*) continue ;; esac
-            seen="$seen$branch "
-            [ "$conclusion" = "failure" ] || continue
-            open=$(gh pr list --repo "$REPO" --state open --head "$branch" --json number --jq length)
-            [ "$open" = "0" ] && continue
-            if gh run view "$id" --repo "$REPO" --log-failed | grep -q MINIMUM_RELEASE_AGE; then
-              echo "Re-running check $id for $branch"
-              gh run rerun "$id" --repo "$REPO" --failed || true
-            fi
-          done
